@@ -2,21 +2,24 @@
  * Host half of the dsh-notify-user bundle.
  *
  * Everything here is registered on the plugin's own context, so unloading the row removes it:
- * the notify_user tool (a progress update card that does not end the turn), the prompt sentence
- * that tells the model when to post one, and a reminder for a model that has gone a long run of
- * tool calls without posting. A delegated subagent receives none of the three: the person
+ * the notify_user tool with the usage guidance attached to its declaration, a reminder for a
+ * model that has gone a long run of tool calls without posting, and the scoped deny that keeps
+ * the tool out of delegated agents. A delegated subagent receives none of them: the person
  * follows the lead conversation, so an update from a child is noise that costs it a call
  * and a turn.
  */
 import { randomUUID } from 'node:crypto';
 
 export const name = 'dsh-notify-user';
-export const inject = ['tools', 'systemPrompt'];
+export const inject = ['tools', 'agents'];
 
 const TOOL_NAME = 'notify_user';
 const DELIVERED = 'Update shown to the user.';
-const SUPPRESSED = 'Notifications are disabled; the update was not displayed.';
+/** PTC's program entry: the wrapper call is not an independent tool call for reminder purposes. */
+const PROGRAM_ENTRY = 'run_code';
 const NUDGE_SOURCE = 'notify-user-nudge';
+/** Projection key carrying each Session's latest update to the browser Session panel. */
+const PROJECTION_KEY = 'notifyUserLatest';
 
 /**
  * Whether the agent runs a delegated session, read from the same session-header marker the
@@ -26,12 +29,6 @@ const NUDGE_SOURCE = 'notify-user-nudge';
  * @returns whether the session is delegated work
  */
 const isSubagent = (agent) => agent?.session?.header?.origin === 'subagent';
-
-/**
- * Prompt placement: SECTION_ORDERS.TOOL_REPORT = 2900 (dsh-system-prompt/lib/types/index.d.ts),
- * the band that already carries reporting guidance, ahead of the MCP and SDK sections.
- */
-const SECTION_ORDER = 2900;
 
 const DEFAULT_NUDGE_AFTER = 8;
 const DEFAULT_NUDGE_REPEAT = 8;
@@ -67,15 +64,11 @@ const PARAMETERS = {
   properties: {
     title: {
       type: 'string',
-      minLength: 1,
-      // Rendered as a single heading line: no line break, and never blank.
-      pattern: '^(?!\\s+$)[^\\r\\n]+$',
       description:
         'Required: a one-line, specific headline naming the actual finding, task, or current phase, under roughly 60 characters. Do not use generic labels such as 进度更新 or Progress update.',
     },
     message: {
       type: 'string',
-      minLength: 1,
       description:
         'The details behind the title, without repeating it: a short paragraph followed by a few bullet points, under roughly 1000 characters.',
     },
@@ -109,6 +102,96 @@ function argumentError(args) {
   if (typeof message !== 'string' || message.trim().length === 0) return 'message must not be empty.';
   return undefined;
 }
+
+/**
+ * The latest update one Session published: the argument values the tool accepted, the
+ * appending event's time, and the call id the browser keys one manual expansion choice by.
+ * @typedef {{ title: string, message: string, time: number, callId: string }} LatestUpdate
+ */
+
+/**
+ * Validate a persisted or wire value of the projection. The registry hands persisted state and
+ * published views back only when this accepts them, so a rejected value folds from `init`.
+ * @param {unknown} value
+ * @returns {LatestUpdate | null}
+ */
+function parseLatest(value) {
+  if (value === null) return null;
+  const record = typeof value === 'object' && value !== null ? /** @type {Record<string, unknown>} */ (value) : {};
+  const { title, message, time, callId } = record;
+  if (typeof title !== 'string' || title.length === 0) throw new Error('latest update: title must be a non-empty string');
+  if (typeof message !== 'string' || message.trim().length === 0) throw new Error('latest update: message must be a non-empty string');
+  if (typeof time !== 'number' || !Number.isFinite(time)) throw new Error('latest update: time must be a finite number');
+  if (typeof callId !== 'string' || callId.length === 0) throw new Error('latest update: callId must be a non-empty string');
+  return { title, message, time, callId };
+}
+
+/**
+ * One native `tool/call` or PTC `tool/ptc-dispatch-start` as a published update, or null when that
+ * call posted nothing. The tool rejects an unusable argument set with a tool result, so the same
+ * check here keeps rejected calls out of the panel while leaving them in the conversation as the
+ * model saw them.
+ * @param {{ arguments?: unknown, callId?: unknown, subCallId?: unknown }} data the logged call
+ * @param {number} time the appending event's timestamp
+ * @returns {LatestUpdate | null}
+ */
+function latestOfCall(data, time) {
+  let args;
+  if (typeof data.arguments === 'string') {
+    try {
+      args = JSON.parse(data.arguments);
+    } catch {
+      return null;
+    }
+  } else if (typeof data.arguments === 'object' && data.arguments !== null) {
+    args = data.arguments;
+  } else {
+    return null;
+  }
+  if (argumentError(args) !== undefined) return null;
+  const input = /** @type {{ title: string, message: string }} */ (args);
+  // The panel keys one expansion choice by this id, so a call without one is not showable.
+  const callId = typeof data.callId === 'string'
+    ? data.callId
+    : typeof data.subCallId === 'string' ? data.subCallId : '';
+  if (callId === '') return null;
+  return {
+    title: input.title,
+    message: input.message,
+    time,
+    callId,
+  };
+}
+
+/**
+ * The Host's read model of a Session's latest update. It folds the durable log, so the browser
+ * rebuilds the panel entry after a reload, and an older Session shows the update it published last.
+ * Every other event returns the same state reference, which suppresses downstream work.
+ */
+const progressProjection = {
+  key: PROJECTION_KEY,
+  // Version 2 folds PTC sub-call starts into the same latest-update state; older
+  // checkpoints replay from the log instead of keeping a state that missed them.
+  stateVersion: 2,
+  stateSchema: {
+    parse: (value) => {
+      const record = typeof value === 'object' && value !== null ? /** @type {Record<string, unknown>} */ (value) : {};
+      return { latest: parseLatest(record.latest ?? null) };
+    },
+  },
+  init: () => ({ latest: null }),
+  apply: (state, event) => {
+    if (event.type !== 'tool/call' && event.type !== 'tool/ptc-dispatch-start') return state;
+    if (event.data?.name !== TOOL_NAME) return state;
+    const latest = latestOfCall(event.data, event.time);
+    return latest === null ? state : { latest };
+  },
+  wire: {
+    viewSchema: { parse: parseLatest },
+    // The state reference changes only when an update lands, so an equal identity repaints nothing.
+    view: (state) => state.latest,
+  },
+};
 
 /**
  * The reminder text. This plugin counts individual tool calls in tools/post-execute rather than
@@ -168,11 +251,59 @@ export function apply(ctx, config = {}) {
    */
   const runs = new WeakMap();
 
-  ctx.tools.register(
-    {
+  /**
+   * The deny layer this plugin installed for each delegated agent. The layer lives on the
+   * agent's scoped context, so it is released on agent disposal and when the plugin unloads.
+   * @type {Map<object, () => void>}
+   */
+  const subagentRestrictions = new Map();
+
+  /** Install one deny layer for a delegated agent, at most once. */
+  const restrictSubagent = (agent) => {
+    if (!enabled || !isSubagent(agent) || subagentRestrictions.has(agent)) return;
+    subagentRestrictions.set(agent, agent.ctx.tools.restrict({ deny: [TOOL_NAME] }));
+  };
+
+  /** Lift one delegated agent's deny layer, if this plugin installed it. */
+  const releaseSubagent = (agent) => {
+    const release = subagentRestrictions.get(agent);
+    if (release === undefined) return;
+    subagentRestrictions.delete(agent);
+    release();
+  };
+
+  /**
+   * Register the read model inside its own injection, so a Host without the projection registry
+   * keeps the tool and the conversation card and only loses the Session panel entry.
+   */
+  ctx.inject(['sessionProjections'], (projectionCtx) => {
+    projectionCtx.effect(() => {
+      let handle;
+      let released = false;
+      Promise.resolve(projectionCtx.sessionProjections.register(progressProjection)).then(
+        (registered) => {
+          if (released) void registered.dispose();
+          else handle = registered;
+        },
+        (error) => {
+          warn('dsh-notify-user: the latest-progress projection did not register; the Session panel shows no progress: ' + String(error?.message ?? error));
+        },
+      );
+      return () => {
+        released = true;
+        if (handle !== undefined) void handle.dispose();
+      };
+    }, 'dsh-notify-user: latest progress projection');
+  });
+
+  if (enabled) {
+    ctx.tools.register({
       name: TOOL_NAME,
       description: DESCRIPTION,
       parameters: PARAMETERS,
+      // The registry renders this guidance with the declaration, including the PTC program
+      // binding; a scoped deny removes both.
+      guidance: { order: 'TOOL_REPORT', text: GUIDANCE },
       output: {
         schema: { type: 'string' },
         render: (_args, value) => [{ type: 'text', text: value }],
@@ -180,27 +311,29 @@ export function apply(ctx, config = {}) {
       // Posting an update touches nothing shared, so its siblings need not wait for it.
       isConcurrencySafe: () => true,
       execute(args, exec) {
-        // The call is the reset. A nested program call never reaches this plugin's post-execute
-        // listener, but every call runs its body, so an update always clears the run.
+        // The call is the reset. A nested program call also reaches the post-execute
+        // listener; resetting here clears the run before the tool result is posted.
         if (exec?.agent !== undefined) runs.delete(exec.agent);
         const failure = argumentError(args);
         if (failure !== undefined) return failure;
-        return enabled ? DELIVERED : SUPPRESSED;
+        return DELIVERED;
       },
-    },
-    // A disabled deployment hides the tool from every agent rather than answering its calls,
-    // and a delegated subagent never receives it: its cards land in a session the person is
-    // not following. A step the condition excludes loses the tool from both its declarations
-    // and its dispatch.
-    { when: ({ agent }) => enabled && !isSubagent(agent) },
-  );
+    });
+  }
 
-  ctx.systemPrompt.section({
-    name: 'tool:notify_user',
-    order: SECTION_ORDER,
-    // Only agents that can actually call the tool are told about it.
-    text: ({ scope, toolSet }) => (ctx.tools.get(TOOL_NAME, scope, toolSet) === undefined ? '' : GUIDANCE),
+  // A delegated subagent must not receive the tool: its cards land in a session the person
+  // is not following. The scoped deny hides the declaration and its guidance on the next request.
+  ctx.effect(() => () => {
+    for (const release of subagentRestrictions.values()) release();
+    subagentRestrictions.clear();
+  }, 'dsh-notify-user: subagent tool restrictions');
+  ctx.on('agent/created', ({ agent }) => {
+    restrictSubagent(agent);
   });
+  ctx.on('agent/disposed', ({ agent }) => {
+    releaseSubagent(agent);
+  });
+  for (const agent of ctx.agents.list()) restrictSubagent(agent);
 
   /**
    * Advance the calling agent's run and build the reminder when one is due.
@@ -213,11 +346,12 @@ export function apply(ctx, config = {}) {
       runs.delete(agent);
       return undefined;
     }
-    // The reminder follows the registration's visibility. The registry lookup below reads
-    // the registration layer, which a hidden tool (a disabled deployment or a delegated
-    // caller) still answers, so the same gate runs first.
+    // The PTC program entry wraps its nested calls; counting it would count the same work
+    // twice. The nested calls reach this listener individually.
+    if (exec.name === PROGRAM_ENTRY) return undefined;
+    // A disabled deployment and a delegated agent are the plugin's own visibility conditions.
+    // A user-imposed restriction can still hide the tool; a reminder is harmless there.
     if (!enabled || isSubagent(agent)) return undefined;
-    if (ctx.tools.get(TOOL_NAME, agent) === undefined) return undefined;
     const run = runs.get(agent) ?? { calls: 0, remindedAt: 0 };
     run.calls += 1;
     runs.set(agent, run);
